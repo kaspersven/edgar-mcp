@@ -1,0 +1,7 @@
+# Local secrets / personal config — never commit
+.env
+.env.*
+.claude/settings.local.json
+
+# WSL/Windows download metadata
+*:Zone.Identifier
