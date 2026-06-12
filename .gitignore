@@ -5,3 +5,12 @@
 
 # WSL/Windows download metadata
 *:Zone.Identifier
+
+# Python
+.venv/
+dist/
+build/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
