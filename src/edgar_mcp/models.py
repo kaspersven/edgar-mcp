@@ -151,6 +151,61 @@ class CompanyFacts(BaseModel):
     source_url: str = Field(..., description="SEC companyfacts API URL this bundle was built from.")
 
 
+class ConceptSummary(BaseModel):
+    """A single concept a company has reported, without its observations.
+
+    One row of a discovery listing: which taxonomy and tag it is, its label and
+    the units it was reported in, and how many distinct observations exist after
+    dedup. No values are included — use get_financial_concept or
+    get_company_facts to fetch the actual time series.
+    """
+
+    taxonomy: str = Field(
+        ..., description="XBRL taxonomy the concept was found under, e.g. 'us-gaap'."
+    )
+    concept: str = Field(..., description="XBRL tag / concept name, e.g. 'NetIncomeLoss'.")
+    label: str | None = Field(None, description="Human-readable concept label, if provided.")
+    units: list[str] = Field(..., description="Units the concept was reported in, e.g. ['USD'].")
+    observation_count: int = Field(
+        ..., description="Distinct observations available after dedup across all periods and units."
+    )
+
+
+class ConceptList(BaseModel):
+    """The concepts a company has reported, for discovery.
+
+    Returned by list_concepts. Lists the (taxonomy, concept) pairs present in
+    SEC's companyfacts payload, narrowed by the optional taxonomy and search
+    filters, ordered most-reported-first. `total_concepts` counts every concept
+    matching the filters before the limit; `returned_concepts` counts those
+    actually returned, and `truncated` is True when the limit dropped some.
+    """
+
+    cik: str = Field(..., description="Zero-padded 10-digit CIK.")
+    entity_name: str | None = Field(None, description="Company name as reported by SEC.")
+    taxonomy: str | None = Field(
+        None, description="Taxonomy filter applied, or None when all taxonomies were listed."
+    )
+    search: str | None = Field(
+        None, description="Case-insensitive substring filter applied to tag/label, or None."
+    )
+    concepts: list[ConceptSummary] = Field(
+        ..., description="Matched concepts, most-reported-first, after filters and limit."
+    )
+    total_concepts: int = Field(
+        ..., description="Concepts matching the filters before the limit (may exceed returned)."
+    )
+    returned_concepts: int = Field(
+        ..., description="Number of concepts actually returned after the limit cap."
+    )
+    truncated: bool = Field(
+        ..., description="True when the limit dropped concepts beyond those returned."
+    )
+    source_url: str = Field(
+        ..., description="SEC companyfacts API URL this listing was built from."
+    )
+
+
 class Filing(BaseModel):
     """A single filing from a company's submission history, with its links.
 

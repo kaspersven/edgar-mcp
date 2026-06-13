@@ -12,6 +12,7 @@ analysis, market data, or LLM calls.
 | `list_filings(cik_or_ticker, form_type=None, limit=10)` | List filings: type, date, accession, URL. |
 | `get_financial_concept(cik_or_ticker, concept, ...)` | One XBRL concept as a time series. |
 | `get_company_facts(cik_or_ticker, concepts=None)` | Bundled key financials. |
+| `list_concepts(cik_or_ticker, taxonomy=None, search=None, ...)` | Discover which XBRL concepts a company reports (names, labels, units, counts). |
 
 Every response includes the SEC source URL, and every value carries provenance
 (tag, filing date, accession, form).
