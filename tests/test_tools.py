@@ -729,7 +729,7 @@ async def test_list_filings_flags_more_available_when_files_present() -> None:
         "cik": 320193,
         "name": "Apple Inc.",
         "filings": {
-            "recent": SUBMISSIONS_JSON["filings"]["recent"],
+            "recent": FILINGS_SUBMISSIONS_JSON["filings"]["recent"],
             "files": [{"name": "CIK0000320193-submissions-001.json", "filingCount": 1000}],
         },
     }
