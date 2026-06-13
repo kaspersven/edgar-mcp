@@ -1,8 +1,8 @@
 """Typed EDGAR tools: validation, result caps, provenance.
 
-The four tools (resolve_company, list_filings, get_financial_concept,
-get_company_facts) live here. Each validates inputs, caps result sizes, returns
-pydantic models, and includes the SEC source URL.
+The five tools (resolve_company, list_filings, get_financial_concept,
+get_company_facts, list_concepts) live here. Each validates inputs, caps result
+sizes, returns pydantic models, and includes the SEC source URL.
 
 This module also owns ``resolve_cik``, the shared ticker/CIK -> padded-CIK
 resolver that every company-scoped tool depends on.

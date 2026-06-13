@@ -1,6 +1,6 @@
 """MCP server entrypoint.
 
-Registers the four EDGAR tools and runs over stdio transport.
+Registers the five EDGAR tools and runs over stdio transport.
 
 A single process-wide :class:`EdgarClient` (built from the ``EDGAR_USER_AGENT``
 env var) backs every tool, so the ``client`` argument the tool functions take is
@@ -34,8 +34,9 @@ mcp: FastMCP = FastMCP(
         "Read-only access to SEC EDGAR. Resolve a company to its CIK with "
         "resolve_company, list its filings with list_filings, and read its XBRL "
         "financials with get_financial_concept (one line item) or "
-        "get_company_facts (a key-financials bundle). Every result includes the "
-        "SEC source URL it was built from."
+        "get_company_facts (a key-financials bundle). To discover which concepts "
+        "a company actually reports before fetching values, use list_concepts. "
+        "Every result includes the SEC source URL it was built from."
     ),
 )
 
