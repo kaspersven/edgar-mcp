@@ -54,6 +54,31 @@ Add to `claude_desktop_config.json`:
 }
 ```
 
+#### Windows + WSL
+
+If the project lives in WSL but Claude Desktop runs on Windows, launch through
+`wsl.exe` and set the User-Agent with `env` rather than a login shell:
+
+```json
+{
+  "mcpServers": {
+    "edgar": {
+      "command": "wsl.exe",
+      "args": [
+        "--cd", "/home/you/edgar-mcp",
+        "--", "env", "EDGAR_USER_AGENT=Your Name your-email@example.com",
+        "/home/you/.local/bin/uv", "run", "edgar-mcp"
+      ]
+    }
+  }
+}
+```
+
+Do **not** wrap the command in `bash -lic`: a login/interactive shell prints the
+distro's MOTD banner to stdout, and since MCP speaks JSON-RPC over stdout those
+banner lines surface as "not valid JSON" and the server fails to register. Use
+the absolute path to `uv` so no PATH resolution is needed.
+
 ## Architecture
 
 Three layers, each depending only on the one below it:
