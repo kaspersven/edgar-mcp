@@ -702,8 +702,14 @@ async def list_filings(
 
     data = await client.fetch_submissions(cik)
     payload = data if isinstance(data, dict) else {}
-    filings_section = payload.get("filings")
-    recent = filings_section.get("recent") if isinstance(filings_section, dict) else None
+    filings_section = payload.get("filings") if isinstance(payload.get("filings"), dict) else {}
+    recent = filings_section.get("recent")
+
+    # SEC splits long histories: the most recent filings live in `recent`, older
+    # ones in `filings.files` pages this tool does not fetch. A non-empty `files`
+    # means the list (and total_filings) cover only the recent window.
+    older_pages = filings_section.get("files")
+    more_available = isinstance(older_pages, list) and len(older_pages) > 0
 
     filings = _collect_filings(recent, int(cik), form_filter=form_filter)
     total = len(filings)
@@ -716,5 +722,6 @@ async def list_filings(
         filings=filings,
         total_filings=total,
         returned_filings=len(filings),
+        more_available=more_available,
         source_url=source_url,
     )
