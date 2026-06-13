@@ -19,9 +19,10 @@ from fastmcp.exceptions import ToolError as MCPToolError
 
 from . import tools
 from .client import DEFAULT_TAXONOMY, EdgarClient, EdgarError
-from .models import Company, CompanyFacts, FilingList, FinancialConcept
+from .models import Company, CompanyFacts, ConceptList, FilingList, FinancialConcept
 from .tools import (
     DEFAULT_CONCEPT_LIMIT,
+    DEFAULT_CONCEPTS_LIMIT,
     DEFAULT_FACTS_PER_CONCEPT,
     DEFAULT_FILINGS_LIMIT,
     ToolError,
@@ -115,6 +116,25 @@ async def get_company_facts(
             cik_or_ticker,
             concepts,
             per_concept_limit=per_concept_limit,
+        )
+    except (ToolError, EdgarError) as exc:
+        raise MCPToolError(str(exc)) from exc
+
+
+@mcp.tool(description=tools.list_concepts.__doc__)
+async def list_concepts(
+    cik_or_ticker: str,
+    taxonomy: str | None = None,
+    search: str | None = None,
+    limit: int = DEFAULT_CONCEPTS_LIMIT,
+) -> ConceptList:
+    try:
+        return await tools.list_concepts(
+            _get_client(),
+            cik_or_ticker,
+            taxonomy,
+            search,
+            limit=limit,
         )
     except (ToolError, EdgarError) as exc:
         raise MCPToolError(str(exc)) from exc

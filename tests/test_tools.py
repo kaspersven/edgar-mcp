@@ -17,16 +17,25 @@ from edgar_mcp.client import (
     company_tickers_url,
     submissions_url,
 )
-from edgar_mcp.models import Company, CompanyFacts, FilingList, FinancialConcept
+from edgar_mcp.models import (
+    Company,
+    CompanyFacts,
+    ConceptList,
+    FilingList,
+    FinancialConcept,
+)
 from edgar_mcp.tools import (
     DEFAULT_KEY_CONCEPTS,
+    MAX_CONCEPTS_LIMIT,
     MAX_FACTS_CONCEPTS,
     MAX_FILINGS_LIMIT,
+    MAX_SEARCH_LEN,
     CompanyNotFoundError,
     ConceptNotFoundError,
     InvalidInputError,
     get_company_facts,
     get_financial_concept,
+    list_concepts,
     list_filings,
     resolve_cik,
     resolve_company,
@@ -596,6 +605,115 @@ async def test_facts_input_validation() -> None:
             await get_company_facts(
                 client, "AAPL", [f"Concept{i}" for i in range(MAX_FACTS_CONCEPTS + 1)]
             )
+
+
+# --- list_concepts ---------------------------------------------------------------
+#
+# Reuses FACTS_JSON: us-gaap Revenues (3 distinct obs after dedup), us-gaap Assets
+# (1), and dei EntityCommonStockSharesOutstanding (1) — 3 concepts in two taxonomies.
+
+
+@respx.mock
+async def test_concepts_lists_with_counts_units_and_order() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        result = await list_concepts(client, "320193")
+
+    assert isinstance(result, ConceptList)
+    assert result.cik == "0000320193"
+    assert result.entity_name == "Apple Inc."
+    assert result.source_url == url
+    assert result.taxonomy is None and result.search is None
+    assert result.total_concepts == 3
+    assert result.returned_concepts == 3
+    assert result.truncated is False
+
+    # Most-reported-first; ties (count 1) broken by taxonomy then tag: dei < us-gaap.
+    assert [(c.taxonomy, c.concept, c.observation_count) for c in result.concepts] == [
+        ("us-gaap", "Revenues", 3),
+        ("dei", "EntityCommonStockSharesOutstanding", 1),
+        ("us-gaap", "Assets", 1),
+    ]
+    revenues = result.concepts[0]
+    assert revenues.label == "Revenues"
+    assert revenues.units == ["USD"]
+
+
+@respx.mock
+async def test_concepts_taxonomy_filter_normalized() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        # Upper-case filter is normalized; the dei concept is excluded.
+        result = await list_concepts(client, "320193", taxonomy="US-GAAP")
+
+    assert result.taxonomy == "us-gaap"
+    assert {c.concept for c in result.concepts} == {"Revenues", "Assets"}
+    assert all(c.taxonomy == "us-gaap" for c in result.concepts)
+    assert result.total_concepts == 2
+
+
+@respx.mock
+async def test_concepts_search_matches_tag_and_label() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        # Case-insensitive match on the tag name.
+        by_tag = await list_concepts(client, "320193", search="REVENUE")
+        # Match on the human label ("Shares Outstanding"), not the tag.
+        by_label = await list_concepts(client, "320193", search="shares")
+
+    assert by_tag.search == "revenue"
+    assert [c.concept for c in by_tag.concepts] == ["Revenues"]
+    assert [c.concept for c in by_label.concepts] == ["EntityCommonStockSharesOutstanding"]
+
+
+@respx.mock
+async def test_concepts_limit_caps_and_flags_truncated() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        result = await list_concepts(client, "320193", limit=1)
+
+    assert result.returned_concepts == 1
+    assert result.total_concepts == 3
+    assert result.truncated is True
+    # The single returned concept is the most-reported one.
+    assert result.concepts[0].concept == "Revenues"
+
+
+@respx.mock
+async def test_concepts_limit_clamped_to_max() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        result = await list_concepts(client, "320193", limit=MAX_CONCEPTS_LIMIT + 50)
+
+    assert result.returned_concepts == 3
+    assert result.truncated is False
+
+
+@respx.mock
+async def test_concepts_handles_missing_facts() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json={"entityName": "Apple Inc."}))
+    async with make_client() as client:
+        result = await list_concepts(client, "320193")
+
+    assert result.concepts == []
+    assert result.total_concepts == 0
+    assert result.truncated is False
+
+
+async def test_concepts_input_validation() -> None:
+    async with make_client() as client:
+        with pytest.raises(InvalidInputError):
+            await list_concepts(client, "AAPL", taxonomy="us gaap")  # space
+        with pytest.raises(InvalidInputError):
+            await list_concepts(client, "AAPL", search="x" * (MAX_SEARCH_LEN + 1))
+        with pytest.raises(InvalidInputError):
+            await list_concepts(client, "AAPL", limit=0)
 
 
 # --- list_filings ---------------------------------------------------------------

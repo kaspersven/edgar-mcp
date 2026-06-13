@@ -1,6 +1,6 @@
 """Tests for the FastMCP server wiring.
 
-The four tool functions are exercised through the registered FastMCP tools
+The five tool functions are exercised through the registered FastMCP tools
 (``mcp.call_tool``), not called directly, so this covers registration, the
 hidden shared-client argument, and translation of tool/client errors into clean
 MCP ToolErrors. All EDGAR HTTP is mocked with respx; the shared client is
@@ -17,6 +17,7 @@ from edgar_mcp.client import (
     EdgarClient,
     MissingUserAgentError,
     company_concept_url,
+    company_facts_url,
     company_tickers_url,
     submissions_url,
 )
@@ -88,8 +89,35 @@ CONCEPT_JSON = {
 }
 
 
-def test_all_four_tools_registered():
-    """The server exposes exactly the four documented tools."""
+FACTS_JSON = {
+    "cik": 320193,
+    "entityName": "Apple Inc.",
+    "facts": {
+        "us-gaap": {
+            "NetIncomeLoss": {
+                "label": "Net Income (Loss)",
+                "units": {
+                    "USD": [
+                        {
+                            "start": "2022-09-25",
+                            "end": "2023-09-30",
+                            "val": 96995000000,
+                            "accn": "0000320193-23-000106",
+                            "fy": 2023,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2023-11-03",
+                        }
+                    ]
+                },
+            }
+        }
+    },
+}
+
+
+def test_all_tools_registered():
+    """The server exposes exactly the five documented tools."""
     import asyncio
 
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
@@ -98,6 +126,7 @@ def test_all_four_tools_registered():
         "list_filings",
         "get_financial_concept",
         "get_company_facts",
+        "list_concepts",
     }
 
 
@@ -154,6 +183,24 @@ async def test_get_financial_concept_through_mcp(shared_client):
     data = result.structured_content
     assert data["concept"] == "NetIncomeLoss"
     assert data["observations"][0]["value"] == 96995000000
+
+
+@respx.mock
+async def test_list_concepts_through_mcp(shared_client):
+    respx.get(company_tickers_url()).mock(return_value=httpx.Response(200, json=TICKERS_JSON))
+    respx.get(company_facts_url("0000320193")).mock(
+        return_value=httpx.Response(200, json=FACTS_JSON)
+    )
+
+    result = await server.mcp.call_tool(
+        "list_concepts", {"cik_or_ticker": "AAPL", "search": "income"}
+    )
+
+    data = result.structured_content
+    assert data["total_concepts"] == 1
+    assert data["concepts"][0]["concept"] == "NetIncomeLoss"
+    assert data["concepts"][0]["observation_count"] == 1
+    assert data["source_url"] == company_facts_url("0000320193")
 
 
 async def test_invalid_input_becomes_mcp_tool_error(shared_client):

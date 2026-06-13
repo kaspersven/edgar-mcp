@@ -29,7 +29,9 @@ from .models import (
     Company,
     CompanyFacts,
     ConceptFacts,
+    ConceptList,
     ConceptObservation,
+    ConceptSummary,
     Filing,
     FilingList,
     FinancialConcept,
@@ -46,6 +48,13 @@ MAX_FACTS_CONCEPTS = 50
 
 DEFAULT_FILINGS_LIMIT = 10
 MAX_FILINGS_LIMIT = 100
+
+DEFAULT_CONCEPTS_LIMIT = 100
+MAX_CONCEPTS_LIMIT = 1000
+
+# Bounds the optional substring search so a pathological value can't be passed
+# straight through into the response echo.
+MAX_SEARCH_LEN = 100
 
 # Default bundle of widely-reported key financials, used when no concepts are
 # named. Revenue is surfaced under both the legacy and ASC-606 tags rather than
@@ -551,6 +560,135 @@ async def get_company_facts(
         requested_concepts=requested,
         concepts=found,
         missing_concepts=missing,
+        source_url=source_url,
+    )
+
+
+# --- list_concepts ---------------------------------------------------------------
+
+
+def _concept_matches_search(concept: str, label: object, needle: str) -> bool:
+    """Case-insensitive substring match against the tag name and label."""
+    if needle in concept.lower():
+        return True
+    return isinstance(label, str) and needle in label.lower()
+
+
+async def list_concepts(
+    client: EdgarClient,
+    cik_or_ticker: str,
+    taxonomy: str | None = None,
+    search: str | None = None,
+    *,
+    limit: int = DEFAULT_CONCEPTS_LIMIT,
+) -> ConceptList:
+    """List the XBRL concepts a company has actually reported, for discovery.
+
+    Use this when you do not yet know which concept tag to ask for: it returns
+    the line items a company has tagged in its filings — each with its taxonomy,
+    tag name, human label, units, and how many observations exist — so you can
+    then fetch a series with get_financial_concept or get_company_facts. It does
+    NOT return any values; it is a menu of what is available, most-reported-first.
+
+    Args:
+        cik_or_ticker: A ticker ("AAPL", "BRK-B") or a CIK ("320193" or
+            "0000320193"). Tickers are resolved via SEC's company_tickers map.
+        taxonomy: Optional taxonomy filter, e.g. "us-gaap", "dei", "ifrs-full".
+            When omitted, concepts from every taxonomy present are listed.
+        search: Optional case-insensitive substring matched against each tag name
+            and label, e.g. "revenue" or "cash". When omitted, no text filter is
+            applied.
+        limit: Maximum concepts to return, most-reported-first. Defaults to 100;
+            values above the hard cap of 1000 are clamped.
+
+    Returns:
+        A ConceptList with one ConceptSummary per matched (taxonomy, concept),
+        ordered by observation count (descending), then taxonomy and tag. It
+        reports the filters applied, total_concepts matching before the limit,
+        returned_concepts, a truncated flag, and the companyfacts source URL.
+
+    Raises:
+        InvalidInputError: the taxonomy, search, or limit is invalid.
+        CompanyNotFoundError: the ticker matches no company.
+    """
+    taxonomy_filter: str | None = None
+    if taxonomy is not None:
+        taxonomy_norm = taxonomy.strip().lower()
+        if not _TAXONOMY_RE.match(taxonomy_norm):
+            raise InvalidInputError(
+                f"taxonomy {taxonomy!r} must be a namespace like 'us-gaap' or 'ifrs-full'."
+            )
+        taxonomy_filter = taxonomy_norm
+
+    needle: str | None = None
+    if search is not None:
+        stripped = search.strip()
+        if stripped:
+            if len(stripped) > MAX_SEARCH_LEN:
+                raise InvalidInputError(
+                    f"search must be at most {MAX_SEARCH_LEN} characters."
+                )
+            needle = stripped.lower()
+
+    if limit < 1:
+        raise InvalidInputError("limit must be >= 1.")
+    capped = min(limit, MAX_CONCEPTS_LIMIT)
+
+    cik = await resolve_cik(client, cik_or_ticker)
+    source_url = company_facts_url(cik)
+
+    data = await client.fetch_company_facts(cik)
+    payload = data if isinstance(data, dict) else {}
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        facts = {}
+
+    summaries: list[ConceptSummary] = []
+    for tax_name in facts:
+        if taxonomy_filter is not None and tax_name != taxonomy_filter:
+            continue
+        tax_concepts = facts[tax_name]
+        if not isinstance(tax_concepts, dict):
+            continue
+        for concept_name, entry in tax_concepts.items():
+            if not isinstance(entry, dict):
+                continue
+            label = entry.get("label")
+            if needle is not None and not _concept_matches_search(concept_name, label, needle):
+                continue
+            units_map = entry.get("units")
+            if not isinstance(units_map, dict):
+                units_map = {}
+            # Reuse the shared parser/dedup so the count matches what fetching the
+            # concept would actually yield, rather than a raw point tally.
+            _, total = _collect_observations(
+                units_map, source_url=source_url, tag=concept_name, unit_filter=None
+            )
+            summaries.append(
+                ConceptSummary(
+                    taxonomy=tax_name,
+                    concept=concept_name,
+                    label=label if isinstance(label, str) else None,
+                    units=sorted(units_map),
+                    observation_count=total,
+                )
+            )
+
+    # Most-reported-first surfaces the meatiest concepts; ties broken stably by
+    # taxonomy then tag so output is deterministic.
+    summaries.sort(key=lambda s: (-s.observation_count, s.taxonomy, s.concept))
+    total_concepts = len(summaries)
+    returned = summaries[:capped]
+
+    return ConceptList(
+        cik=cik,
+        entity_name=payload.get("entityName"),
+        taxonomy=taxonomy_filter,
+        search=needle,
+        concepts=returned,
+        total_concepts=total_concepts,
+        returned_concepts=len(returned),
+        truncated=total_concepts > len(returned),
         source_url=source_url,
     )
 
