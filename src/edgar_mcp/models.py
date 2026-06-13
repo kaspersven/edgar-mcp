@@ -149,3 +149,55 @@ class CompanyFacts(BaseModel):
         ..., description="Requested concepts not reported under any taxonomy."
     )
     source_url: str = Field(..., description="SEC companyfacts API URL this bundle was built from.")
+
+
+class Filing(BaseModel):
+    """A single filing from a company's submission history, with its links.
+
+    The filing is its own provenance: the accession number, form type, and filed
+    date identify it, and the archive URLs point at the index page and primary
+    document. No filing bodies are fetched or returned.
+    """
+
+    form: str = Field(..., description="Filing / form type, e.g. '10-K', '10-Q', '8-K'.")
+    filing_date: date = Field(..., description="Date the filing was filed with SEC (ISO).")
+    report_date: date | None = Field(
+        None, description="Period-of-report date (ISO), when SEC reports one."
+    )
+    accession: str = Field(..., description="Accession number, e.g. '0000320193-23-000106'.")
+    primary_document: str | None = Field(
+        None, description="Filename of the filing's primary document, when present."
+    )
+    primary_doc_description: str | None = Field(
+        None, description="SEC's description of the primary document, when present."
+    )
+    url: str = Field(..., description="EDGAR archive URL of the filing's index page.")
+    document_url: str | None = Field(
+        None, description="EDGAR archive URL of the primary document, when one is known."
+    )
+
+
+class FilingList(BaseModel):
+    """A capped, most-recent-first slice of a company's filing history.
+
+    Returned by list_filings. Holds the filings from the submissions feed's
+    `recent` arrays, optionally narrowed to one form type. `total_filings` counts
+    every filing matching the form filter before the limit; `returned_filings`
+    counts those actually returned.
+    """
+
+    cik: str = Field(..., description="Zero-padded 10-digit CIK.")
+    entity_name: str | None = Field(None, description="Company name as reported by SEC.")
+    form_type: str | None = Field(
+        None, description="Form-type filter applied, or None when all forms were returned."
+    )
+    filings: list[Filing] = Field(
+        ..., description="Filings, most-recent-first, after the form filter and limit."
+    )
+    total_filings: int = Field(
+        ..., description="Filings matching the form filter before the limit (may exceed returned)."
+    )
+    returned_filings: int = Field(
+        ..., description="Number of filings actually returned after the limit cap."
+    )
+    source_url: str = Field(..., description="SEC submissions API URL this list was built from.")

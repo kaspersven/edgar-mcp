@@ -20,6 +20,8 @@ from .client import (
     EdgarHTTPError,
     company_concept_url,
     company_facts_url,
+    filing_document_url,
+    filing_index_url,
     pad_cik,
     submissions_url,
 )
@@ -28,6 +30,8 @@ from .models import (
     CompanyFacts,
     ConceptFacts,
     ConceptObservation,
+    Filing,
+    FilingList,
     FinancialConcept,
 )
 
@@ -39,6 +43,9 @@ MAX_CONCEPT_LIMIT = 500
 DEFAULT_FACTS_PER_CONCEPT = 8
 MAX_FACTS_PER_CONCEPT = 200
 MAX_FACTS_CONCEPTS = 50
+
+DEFAULT_FILINGS_LIMIT = 10
+MAX_FILINGS_LIMIT = 100
 
 # Default bundle of widely-reported key financials, used when no concepts are
 # named. Revenue is surfaced under both the legacy and ASC-606 tags rather than
@@ -69,6 +76,8 @@ _TICKER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,9}$")
 _CONCEPT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 # An XBRL taxonomy namespace: lowercase letters/digits/hyphen (e.g. us-gaap, ifrs-full).
 _TAXONOMY_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+# A filing form type: alphanumerics plus space/hyphen/slash (e.g. 10-K, S-1/A, DEF 14A).
+_FORM_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 /\-]{0,19}$")
 
 
 # --- Errors --------------------------------------------------------------------
@@ -542,5 +551,170 @@ async def get_company_facts(
         requested_concepts=requested,
         concepts=found,
         missing_concepts=missing,
+        source_url=source_url,
+    )
+
+
+# --- list_filings ---------------------------------------------------------------
+
+
+def _optional_date(value: object) -> str | None:
+    """Return a non-empty date string, or None for missing/blank values.
+
+    SEC leaves reportDate blank for some forms; an empty string would fail date
+    validation, so it is treated as absent.
+    """
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _parse_filing(
+    cik: int, *, accession: object, form: object, filed: object, report: object, document: object,
+    doc_description: object,
+) -> Filing | None:
+    """Build one Filing from the aligned columns of a recent-filings row.
+
+    Returns None when the row lacks the accession or filing date needed to
+    identify and link it.
+    """
+    if not isinstance(accession, str) or not accession.strip():
+        return None
+    filed_str = _optional_date(filed)
+    if filed_str is None:
+        return None
+
+    primary_document = document if isinstance(document, str) and document.strip() else None
+    document_url = (
+        filing_document_url(cik, accession, primary_document) if primary_document else None
+    )
+    try:
+        return Filing(
+            form=str(form) if form is not None else "",
+            filing_date=filed_str,
+            report_date=_optional_date(report),
+            accession=accession,
+            primary_document=primary_document,
+            primary_doc_description=(
+                doc_description if isinstance(doc_description, str) and doc_description else None
+            ),
+            url=filing_index_url(cik, accession),
+            document_url=document_url,
+        )
+    except ValidationError:
+        return None
+
+
+def _collect_filings(recent: object, cik: int, *, form_filter: str | None) -> list[Filing]:
+    """Parse the recent-filings parallel arrays into Filings, preserving order.
+
+    SEC stores each field (accessionNumber, form, filingDate, …) as its own
+    array, aligned by index. Rows are returned most-recent-first; the optional
+    form filter matches the form type case-insensitively.
+    """
+    if not isinstance(recent, dict):
+        return []
+
+    accessions = recent.get("accessionNumber")
+    if not isinstance(accessions, list):
+        return []
+
+    def column(name: str) -> list:
+        col = recent.get(name)
+        return col if isinstance(col, list) else []
+
+    forms = column("form")
+    filed = column("filingDate")
+    reports = column("reportDate")
+    documents = column("primaryDocument")
+    descriptions = column("primaryDocDescription")
+
+    def at(col: list, i: int) -> object:
+        return col[i] if i < len(col) else None
+
+    filings: list[Filing] = []
+    for i, accession in enumerate(accessions):
+        form_value = at(forms, i)
+        if form_filter is not None and str(form_value).upper() != form_filter:
+            continue
+        filing = _parse_filing(
+            cik,
+            accession=accession,
+            form=form_value,
+            filed=at(filed, i),
+            report=at(reports, i),
+            document=at(documents, i),
+            doc_description=at(descriptions, i),
+        )
+        if filing is not None:
+            filings.append(filing)
+    return filings
+
+
+async def list_filings(
+    client: EdgarClient,
+    cik_or_ticker: str,
+    form_type: str | None = None,
+    limit: int = DEFAULT_FILINGS_LIMIT,
+) -> FilingList:
+    """List a company's recent SEC filings, most-recent-first, with links.
+
+    Use this to see what a company has filed — for example its latest 10-K, all
+    its 8-Ks, or the most recent handful of submissions of any type — without
+    fetching any filing body. Each entry carries the form type, filing date,
+    accession number, and EDGAR archive URLs for the index page and primary
+    document. For the financial data inside filings, use get_financial_concept
+    or get_company_facts instead.
+
+    Args:
+        cik_or_ticker: A ticker ("AAPL", "BRK-B") or a CIK ("320193" or
+            "0000320193"). Tickers are resolved via SEC's company_tickers map.
+        form_type: Optional form-type filter, e.g. "10-K", "10-Q", "8-K". Matched
+            case-insensitively against the exact form type; when omitted, all
+            forms are returned.
+        limit: Maximum filings to return, most-recent-first. Defaults to 10;
+            values above the hard cap of 100 are clamped.
+
+    Returns:
+        A FilingList with the resolved CIK, the entity name, the form filter
+        applied, and the filings. total_filings reports how many matched the
+        form filter before the limit, which may exceed the number returned.
+
+    Raises:
+        InvalidInputError: the form_type or limit is invalid.
+        CompanyNotFoundError: the ticker matches no company.
+    """
+    form_filter: str | None = None
+    if form_type is not None:
+        normalized = form_type.strip()
+        if not _FORM_TYPE_RE.match(normalized):
+            raise InvalidInputError(
+                f"form_type {form_type!r} must be a form type like '10-K', '8-K', or 'DEF 14A'."
+            )
+        form_filter = normalized.upper()
+
+    if limit < 1:
+        raise InvalidInputError("limit must be >= 1.")
+    capped = min(limit, MAX_FILINGS_LIMIT)
+
+    cik = await resolve_cik(client, cik_or_ticker)
+    source_url = submissions_url(cik)
+
+    data = await client.fetch_submissions(cik)
+    payload = data if isinstance(data, dict) else {}
+    filings_section = payload.get("filings")
+    recent = filings_section.get("recent") if isinstance(filings_section, dict) else None
+
+    filings = _collect_filings(recent, int(cik), form_filter=form_filter)
+    total = len(filings)
+    filings = filings[:capped]
+
+    return FilingList(
+        cik=cik,
+        entity_name=payload.get("name"),
+        form_type=form_type,
+        filings=filings,
+        total_filings=total,
+        returned_filings=len(filings),
         source_url=source_url,
     )

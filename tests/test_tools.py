@@ -17,15 +17,17 @@ from edgar_mcp.client import (
     company_tickers_url,
     submissions_url,
 )
-from edgar_mcp.models import Company, CompanyFacts, FinancialConcept
+from edgar_mcp.models import Company, CompanyFacts, FilingList, FinancialConcept
 from edgar_mcp.tools import (
     DEFAULT_KEY_CONCEPTS,
     MAX_FACTS_CONCEPTS,
+    MAX_FILINGS_LIMIT,
     CompanyNotFoundError,
     ConceptNotFoundError,
     InvalidInputError,
     get_company_facts,
     get_financial_concept,
+    list_filings,
     resolve_cik,
     resolve_company,
 )
@@ -594,3 +596,123 @@ async def test_facts_input_validation() -> None:
             await get_company_facts(
                 client, "AAPL", [f"Concept{i}" for i in range(MAX_FACTS_CONCEPTS + 1)]
             )
+
+
+# --- list_filings ---------------------------------------------------------------
+
+# A trimmed submissions payload: filings.recent holds parallel arrays, already
+# most-recent-first. Mixes form types and includes one row with an empty
+# reportDate (must parse to None) so optional-date handling is exercised.
+FILINGS_SUBMISSIONS_JSON = {
+    "cik": 320193,
+    "name": "Apple Inc.",
+    "filings": {
+        "recent": {
+            "accessionNumber": [
+                "0000320193-23-000106",
+                "0000320193-23-000077",
+                "0000320193-22-000108",
+            ],
+            "filingDate": ["2023-11-03", "2023-08-04", "2022-10-28"],
+            "reportDate": ["2023-09-30", "2023-07-01", ""],
+            "form": ["10-K", "10-Q", "10-K"],
+            "primaryDocument": ["aapl-20230930.htm", "aapl-20230701.htm", "aapl-20220924.htm"],
+            "primaryDocDescription": ["10-K", "10-Q", "10-K"],
+        },
+        "files": [],
+    },
+}
+
+
+@respx.mock
+async def test_list_filings_parses_with_provenance_and_urls() -> None:
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FILINGS_SUBMISSIONS_JSON))
+    async with make_client() as client:
+        result = await list_filings(client, "320193")
+
+    assert isinstance(result, FilingList)
+    assert result.cik == "0000320193"
+    assert result.entity_name == "Apple Inc."
+    assert result.form_type is None
+    assert result.source_url == url
+    assert result.total_filings == 3
+    assert result.returned_filings == 3
+
+    # Order preserved (most-recent-first as SEC returns it).
+    first = result.filings[0]
+    assert first.form == "10-K"
+    assert str(first.filing_date) == "2023-11-03"
+    assert str(first.report_date) == "2023-09-30"
+    assert first.accession == "0000320193-23-000106"
+    # Archive URLs use the unpadded integer CIK and the de-dashed accession.
+    assert first.url == (
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019323000106/"
+        "0000320193-23-000106-index.htm"
+    )
+    assert first.document_url == (
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019323000106/aapl-20230930.htm"
+    )
+
+    # Empty reportDate parses to None rather than raising.
+    last = result.filings[-1]
+    assert last.report_date is None
+
+
+@respx.mock
+async def test_list_filings_form_filter_case_insensitive() -> None:
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FILINGS_SUBMISSIONS_JSON))
+    async with make_client() as client:
+        result = await list_filings(client, "320193", form_type="10-k")
+
+    assert result.form_type == "10-k"
+    assert {f.form for f in result.filings} == {"10-K"}
+    assert result.total_filings == 2  # two 10-Ks match, the 10-Q is excluded
+    assert result.returned_filings == 2
+
+
+@respx.mock
+async def test_list_filings_limit_caps_and_reports_total() -> None:
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FILINGS_SUBMISSIONS_JSON))
+    async with make_client() as client:
+        result = await list_filings(client, "320193", limit=1)
+
+    assert result.returned_filings == 1
+    assert result.total_filings == 3  # full matching count still reported
+    assert result.filings[0].accession == "0000320193-23-000106"  # most recent kept
+
+
+@respx.mock
+async def test_list_filings_limit_clamped_to_max() -> None:
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FILINGS_SUBMISSIONS_JSON))
+    async with make_client() as client:
+        # A limit above the hard cap is clamped, never rejected.
+        result = await list_filings(client, "320193", limit=MAX_FILINGS_LIMIT + 1000)
+
+    assert result.returned_filings == 3  # only three exist
+
+
+async def test_list_filings_input_validation() -> None:
+    async with make_client() as client:
+        with pytest.raises(InvalidInputError):
+            await list_filings(client, "320193", form_type="10-K; DROP")  # illegal chars
+        with pytest.raises(InvalidInputError):
+            await list_filings(client, "320193", form_type="   ")  # blank
+        with pytest.raises(InvalidInputError):
+            await list_filings(client, "320193", limit=0)  # below 1
+
+
+@respx.mock
+async def test_list_filings_handles_missing_recent() -> None:
+    # A submissions payload with no recent filings yields an empty, valid result.
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json={"cik": 320193, "name": "X"}))
+    async with make_client() as client:
+        result = await list_filings(client, "320193")
+
+    assert result.filings == []
+    assert result.total_filings == 0
+    assert result.returned_filings == 0
