@@ -2,5 +2,274 @@
 
 The four tools (resolve_company, list_filings, get_financial_concept,
 get_company_facts) live here. Each validates inputs, caps result sizes, returns
-pydantic models, and includes the SEC source URL. Built in later sessions.
+pydantic models, and includes the SEC source URL.
+
+This module also owns ``resolve_cik``, the shared ticker/CIK -> padded-CIK
+resolver that every company-scoped tool depends on.
 """
+
+from __future__ import annotations
+
+import re
+
+from pydantic import ValidationError
+
+from .client import (
+    DEFAULT_TAXONOMY,
+    EdgarClient,
+    EdgarHTTPError,
+    company_concept_url,
+    pad_cik,
+)
+from .models import ConceptObservation, FinancialConcept
+
+# --- Limits --------------------------------------------------------------------
+
+DEFAULT_CONCEPT_LIMIT = 40
+MAX_CONCEPT_LIMIT = 500
+
+# --- Input patterns ------------------------------------------------------------
+
+# A CIK: 1-10 digits, optionally prefixed with a case-insensitive "CIK".
+_CIK_RE = re.compile(r"^(?:CIK)?(\d{1,10})$", re.IGNORECASE)
+# A ticker: starts with a letter, then letters/digits/dot/hyphen (e.g. BRK-B, BF.B).
+_TICKER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,9}$")
+# An XBRL concept tag: PascalCase-ish, alphanumeric only (e.g. NetIncomeLoss).
+_CONCEPT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+# An XBRL taxonomy namespace: lowercase letters/digits/hyphen (e.g. us-gaap, ifrs-full).
+_TAXONOMY_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+# --- Errors --------------------------------------------------------------------
+
+
+class ToolError(Exception):
+    """Base class for tool-layer errors surfaced to callers."""
+
+
+class InvalidInputError(ToolError):
+    """An argument failed validation before any request was made."""
+
+
+class CompanyNotFoundError(ToolError):
+    """No company matched the given ticker."""
+
+
+class ConceptNotFoundError(ToolError):
+    """The company never reported the requested XBRL concept."""
+
+
+# --- Resolution ----------------------------------------------------------------
+
+
+def _lookup_ticker(data: object, ticker: str) -> int | None:
+    """Find a CIK for ``ticker`` in SEC's company_tickers map (case-insensitive)."""
+    if not isinstance(data, dict):
+        return None
+    for row in data.values():
+        if isinstance(row, dict) and str(row.get("ticker", "")).upper() == ticker:
+            try:
+                return int(row["cik_str"])
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+async def resolve_cik(client: EdgarClient, cik_or_ticker: str) -> str:
+    """Resolve a ticker or CIK to a zero-padded 10-digit CIK.
+
+    Numeric input (optionally "CIK"-prefixed) is treated as a CIK and padded
+    without a network call. Otherwise the value is validated as a ticker and
+    looked up in SEC's company_tickers map (case-insensitive).
+
+    Raises:
+        InvalidInputError: the value is neither a valid CIK nor a valid ticker.
+        CompanyNotFoundError: a valid ticker that matches no company.
+    """
+    raw = cik_or_ticker.strip()
+    if not raw:
+        raise InvalidInputError("cik_or_ticker must not be empty.")
+
+    cik_match = _CIK_RE.match(raw)
+    if cik_match:
+        return pad_cik(cik_match.group(1))
+
+    if not _TICKER_RE.match(raw):
+        raise InvalidInputError(
+            f"{cik_or_ticker!r} is neither a valid CIK (digits) nor a valid ticker."
+        )
+
+    ticker = raw.upper()
+    data = await client.fetch_company_tickers()
+    cik = _lookup_ticker(data, ticker)
+    if cik is None:
+        raise CompanyNotFoundError(f"No company found for ticker {ticker!r}.")
+    return pad_cik(cik)
+
+
+# --- get_financial_concept -----------------------------------------------------
+
+
+def _observation_identity(obs: ConceptObservation) -> tuple:
+    """Full-record identity used to drop exact duplicates only.
+
+    Two facts are duplicates only if they agree on every field, including the
+    source filing. Differing values for the same period (restatements) have
+    different identities and are therefore kept.
+    """
+    return (
+        obs.unit,
+        obs.start,
+        obs.end,
+        obs.value,
+        obs.accession,
+        obs.form,
+        obs.filed,
+        obs.fiscal_year,
+        obs.fiscal_period,
+        obs.frame,
+    )
+
+
+def _parse_observation(
+    point: object, unit: str, tag: str, source_url: str
+) -> ConceptObservation | None:
+    """Parse one raw fact dict into a ConceptObservation, or None if malformed."""
+    if not isinstance(point, dict):
+        return None
+    try:
+        return ConceptObservation(
+            value=point.get("val"),
+            unit=unit,
+            start=point.get("start"),
+            end=point.get("end"),
+            fiscal_year=point.get("fy"),
+            fiscal_period=point.get("fp"),
+            frame=point.get("frame"),
+            tag=tag,
+            accession=point.get("accn"),
+            form=point.get("form", ""),
+            filed=point.get("filed"),
+            source_url=source_url,
+        )
+    except ValidationError:
+        return None
+
+
+async def get_financial_concept(
+    client: EdgarClient,
+    cik_or_ticker: str,
+    concept: str,
+    *,
+    taxonomy: str = DEFAULT_TAXONOMY,
+    unit: str | None = None,
+    limit: int = DEFAULT_CONCEPT_LIMIT,
+) -> FinancialConcept:
+    """Fetch one XBRL financial concept's reported time series for a company.
+
+    Use this when you need the history of a single line item — for example
+    Revenues, NetIncomeLoss, Assets, or EarningsPerShareDiluted — as reported
+    across a company's filings, with each value's provenance. For a bundle of
+    several key financials at once, use get_company_facts instead.
+
+    Args:
+        cik_or_ticker: A ticker ("AAPL", "BRK-B") or a CIK ("320193" or
+            "0000320193"). Tickers are resolved via SEC's company_tickers map.
+        concept: The XBRL tag in PascalCase, e.g. "Revenues", "NetIncomeLoss".
+        taxonomy: XBRL taxonomy namespace; defaults to "us-gaap". Other values
+            include "dei", "ifrs-full", and "srt".
+        unit: Optional unit filter, e.g. "USD", "USD/shares", "shares". When
+            omitted, observations for every reported unit are returned.
+        limit: Maximum observations to return, most-recent-first. Defaults to
+            40; values above the hard cap of 500 are clamped.
+
+    Returns:
+        A FinancialConcept with the concept metadata, the units present, and a
+        deduplicated, most-recent-first list of observations. Each observation
+        carries its value, unit, period, and provenance (tag, accession, form,
+        filed date, SEC source URL). Restated values for the same period are
+        surfaced together with their filing dates rather than collapsed.
+        total_observations reports the distinct count after dedup, which may
+        exceed the number returned once the limit applies.
+
+    Raises:
+        InvalidInputError: the concept, taxonomy, unit, or limit is invalid.
+        CompanyNotFoundError: the ticker matches no company.
+        ConceptNotFoundError: the company never reported the concept.
+    """
+    concept = concept.strip()
+    if not _CONCEPT_RE.match(concept):
+        raise InvalidInputError(
+            f"concept {concept!r} must be an XBRL tag in PascalCase (letters and digits only)."
+        )
+
+    taxonomy_norm = taxonomy.strip().lower()
+    if not _TAXONOMY_RE.match(taxonomy_norm):
+        raise InvalidInputError(
+            f"taxonomy {taxonomy!r} must be a namespace like 'us-gaap' or 'ifrs-full'."
+        )
+
+    if limit < 1:
+        raise InvalidInputError("limit must be >= 1.")
+    capped = min(limit, MAX_CONCEPT_LIMIT)
+
+    cik = await resolve_cik(client, cik_or_ticker)
+    source_url = company_concept_url(cik, concept, taxonomy_norm)
+
+    try:
+        data = await client.fetch_company_concept(cik, concept, taxonomy_norm)
+    except EdgarHTTPError as exc:
+        if exc.status_code == 404:
+            raise ConceptNotFoundError(
+                f"No {taxonomy_norm} concept {concept!r} reported for CIK {cik}."
+            ) from exc
+        raise
+
+    payload = data if isinstance(data, dict) else {}
+    units_map = payload.get("units")
+    if not isinstance(units_map, dict):
+        units_map = {}
+    available_units = sorted(units_map)
+
+    if unit is not None and unit not in units_map:
+        raise InvalidInputError(
+            f"unit {unit!r} is not reported for {concept!r}; available units: {available_units}."
+        )
+
+    tag = str(payload.get("tag", concept))
+
+    observations: list[ConceptObservation] = []
+    seen: set[tuple] = set()
+    for unit_name, points in units_map.items():
+        if unit is not None and unit_name != unit:
+            continue
+        if not isinstance(points, list):
+            continue
+        for point in points:
+            obs = _parse_observation(point, unit_name, tag, source_url)
+            if obs is None:
+                continue
+            identity = _observation_identity(obs)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            observations.append(obs)
+
+    # Most-recent-first by period end, breaking ties on filing date.
+    observations.sort(key=lambda o: (o.end, o.filed), reverse=True)
+    total = len(observations)
+    observations = observations[:capped]
+
+    return FinancialConcept(
+        cik=cik,
+        entity_name=payload.get("entityName"),
+        taxonomy=str(payload.get("taxonomy", taxonomy_norm)),
+        concept=tag,
+        label=payload.get("label"),
+        description=payload.get("description"),
+        units=available_units,
+        observations=observations,
+        total_observations=total,
+        returned_observations=len(observations),
+        source_url=source_url,
+    )

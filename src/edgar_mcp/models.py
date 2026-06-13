@@ -3,3 +3,65 @@
 Every value carries provenance (tag, filing date, accession, form, source URL)
 and every response includes the SEC source URL. Built alongside the tools.
 """
+
+from __future__ import annotations
+
+from datetime import date
+
+from pydantic import BaseModel, Field
+
+
+class ConceptObservation(BaseModel):
+    """A single reported XBRL fact for a concept, with full provenance.
+
+    One row of a concept's time series: the numeric value, its unit and period,
+    and where it came from. Restated values for the same period appear as
+    separate observations (distinguished by their filing), never merged.
+    """
+
+    value: float = Field(..., description="Reported numeric value, expressed in `unit`.")
+    unit: str = Field(..., description="Unit of measure, e.g. 'USD', 'USD/shares', 'shares'.")
+    start: date | None = Field(
+        None, description="Period start (ISO) for duration facts; None for instant facts."
+    )
+    end: date = Field(..., description="Period end, or the instant date, in ISO form.")
+    fiscal_year: int | None = Field(None, description="Fiscal year the fact was reported for.")
+    fiscal_period: str | None = Field(None, description="Fiscal period, e.g. 'FY', 'Q1'.")
+    frame: str | None = Field(None, description="SEC frame label, e.g. 'CY2009', when present.")
+
+    # Provenance — attached to every value.
+    tag: str = Field(..., description="XBRL tag this value was reported under.")
+    accession: str = Field(..., description="Accession number of the source filing.")
+    form: str = Field(..., description="Form type of the source filing, e.g. '10-K'.")
+    filed: date = Field(..., description="Date the source filing was filed (ISO).")
+    source_url: str = Field(..., description="SEC API URL this value was fetched from.")
+
+
+class FinancialConcept(BaseModel):
+    """One XBRL financial concept time series for a single company.
+
+    Holds the concept's metadata, the units present in the source data, and a
+    deduplicated, most-recent-first list of observations. `total_observations`
+    is the distinct count after dedup and may exceed the number returned once
+    the result-size cap applies.
+    """
+
+    cik: str = Field(..., description="Zero-padded 10-digit CIK.")
+    entity_name: str | None = Field(None, description="Company name as reported by SEC.")
+    taxonomy: str = Field(..., description="XBRL taxonomy namespace, e.g. 'us-gaap'.")
+    concept: str = Field(..., description="XBRL tag / concept name.")
+    label: str | None = Field(None, description="Human-readable concept label, if provided.")
+    description: str | None = Field(None, description="Concept description, if provided.")
+    units: list[str] = Field(
+        ..., description="Units present in the source data, before any unit filter."
+    )
+    observations: list[ConceptObservation] = Field(
+        ..., description="Deduplicated observations, most-recent-first by period end then filed."
+    )
+    total_observations: int = Field(
+        ..., description="Distinct observations available after dedup (may exceed those returned)."
+    )
+    returned_observations: int = Field(
+        ..., description="Number of observations actually returned after the limit cap."
+    )
+    source_url: str = Field(..., description="SEC companyconcept API URL for this concept.")
