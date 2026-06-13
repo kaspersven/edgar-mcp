@@ -2,6 +2,10 @@
 .env
 .env.*
 .claude/settings.local.json
+.claude/.credentials.json
+
+# Claude Code transient worktree checkouts
+.claude/worktrees/
 
 # WSL/Windows download metadata
 *:Zone.Identifier
