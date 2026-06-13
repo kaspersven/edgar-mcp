@@ -159,9 +159,21 @@ class FilingList(BaseModel):
         ..., description="Filings, most-recent-first, after the form filter and limit."
     )
     total_filings: int = Field(
-        ..., description="Filings matching the form filter before the limit (may exceed returned)."
+        ...,
+        description=(
+            "Filings matching the form filter within the most-recent submissions window, "
+            "before the limit (may exceed returned). Not a company's lifetime total — see "
+            "more_available."
+        ),
     )
     returned_filings: int = Field(
         ..., description="Number of filings actually returned after the limit cap."
+    )
+    more_available: bool = Field(
+        ...,
+        description=(
+            "True when SEC reports older filings beyond the recent window (in filings.files) "
+            "that this tool does not fetch, so the list and total_filings are partial."
+        ),
     )
     source_url: str = Field(..., description="SEC submissions API URL this list was built from.")

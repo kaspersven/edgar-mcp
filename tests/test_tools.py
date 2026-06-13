@@ -547,6 +547,8 @@ async def test_list_filings_parses_with_provenance_and_urls() -> None:
     assert result.source_url == url
     assert result.total_filings == 3
     assert result.returned_filings == 3
+    # filings.files is empty here, so the recent window is the whole history.
+    assert result.more_available is False
 
     # Order preserved (most-recent-first as SEC returns it).
     first = result.filings[0]
@@ -625,3 +627,25 @@ async def test_list_filings_handles_missing_recent() -> None:
     assert result.filings == []
     assert result.total_filings == 0
     assert result.returned_filings == 0
+    assert result.more_available is False
+
+
+@respx.mock
+async def test_list_filings_flags_more_available_when_files_present() -> None:
+    # A non-empty filings.files means older filings exist beyond the recent
+    # window; the tool flags the partiality rather than silently dropping them.
+    payload = {
+        "cik": 320193,
+        "name": "Apple Inc.",
+        "filings": {
+            "recent": SUBMISSIONS_JSON["filings"]["recent"],
+            "files": [{"name": "CIK0000320193-submissions-001.json", "filingCount": 1000}],
+        },
+    }
+    url = submissions_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=payload))
+    async with make_client() as client:
+        result = await list_filings(client, "320193")
+
+    assert result.more_available is True
+    assert result.returned_filings == 3  # still only the recent window is returned
