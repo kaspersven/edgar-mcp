@@ -13,13 +13,17 @@ import respx
 from edgar_mcp.client import (
     EdgarClient,
     company_concept_url,
+    company_facts_url,
     company_tickers_url,
 )
-from edgar_mcp.models import FinancialConcept
+from edgar_mcp.models import CompanyFacts, FinancialConcept
 from edgar_mcp.tools import (
+    DEFAULT_KEY_CONCEPTS,
+    MAX_FACTS_CONCEPTS,
     CompanyNotFoundError,
     ConceptNotFoundError,
     InvalidInputError,
+    get_company_facts,
     get_financial_concept,
     resolve_cik,
 )
@@ -275,3 +279,226 @@ async def test_concept_404_maps_to_concept_not_found() -> None:
     async with make_client() as client:
         with pytest.raises(ConceptNotFoundError):
             await get_financial_concept(client, "320193", "MadeUpConcept")
+
+
+# --- get_company_facts ----------------------------------------------------------
+
+# A trimmed companyfacts payload: Revenues (with a dup + restatement) and Assets
+# under us-gaap, plus a non-key dei concept that must be ignored by the default set.
+FACTS_JSON = {
+    "cik": 320193,
+    "entityName": "Apple Inc.",
+    "facts": {
+        "us-gaap": {
+            "Revenues": {
+                "label": "Revenues",
+                "description": "Amount of revenue recognized.",
+                "units": {
+                    "USD": [
+                        {
+                            "start": "2007-09-30",
+                            "end": "2008-09-27",
+                            "val": 32479000000,
+                            "accn": "0001193125-09-153165",
+                            "fy": 2009,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2009-10-27",
+                        },
+                        {
+                            "start": "2008-09-28",
+                            "end": "2009-09-26",
+                            "val": 42905000000,
+                            "accn": "0001193125-09-214859",
+                            "fy": 2009,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2009-10-27",
+                        },
+                        # Exact duplicate -> deduped away.
+                        {
+                            "start": "2008-09-28",
+                            "end": "2009-09-26",
+                            "val": 42905000000,
+                            "accn": "0001193125-09-214859",
+                            "fy": 2009,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2009-10-27",
+                        },
+                        # Restatement for the same period -> kept.
+                        {
+                            "start": "2008-09-28",
+                            "end": "2009-09-26",
+                            "val": 42910000000,
+                            "accn": "0001193125-10-999999",
+                            "fy": 2010,
+                            "fp": "FY",
+                            "form": "10-K/A",
+                            "filed": "2010-10-27",
+                        },
+                    ]
+                },
+            },
+            "Assets": {
+                "label": "Assets",
+                "units": {
+                    "USD": [
+                        {
+                            "end": "2009-09-26",
+                            "val": 53851000000,
+                            "accn": "0001193125-09-214859",
+                            "fy": 2009,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2009-10-27",
+                        }
+                    ]
+                },
+            },
+        },
+        "dei": {
+            "EntityCommonStockSharesOutstanding": {
+                "label": "Shares Outstanding",
+                "units": {
+                    "shares": [
+                        {
+                            "end": "2009-10-16",
+                            "val": 895816758,
+                            "accn": "0001193125-09-214859",
+                            "fy": 2009,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2009-10-27",
+                        }
+                    ]
+                },
+            }
+        },
+    },
+}
+
+
+@respx.mock
+async def test_facts_default_bundle_finds_known_reports_missing() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        result = await get_company_facts(client, "320193")
+
+    assert isinstance(result, CompanyFacts)
+    assert result.cik == "0000320193"
+    assert result.entity_name == "Apple Inc."
+    assert result.source_url == url
+    assert result.requested_concepts == list(DEFAULT_KEY_CONCEPTS)
+
+    found_names = {c.concept for c in result.concepts}
+    assert found_names == {"Revenues", "Assets"}
+    # Default key concepts not reported by this company are surfaced as missing.
+    assert "NetIncomeLoss" in result.missing_concepts
+    assert "Revenues" not in result.missing_concepts
+
+    # Provenance shares the single companyfacts source URL.
+    revenues = next(c for c in result.concepts if c.concept == "Revenues")
+    assert revenues.taxonomy == "us-gaap"
+    assert all(o.source_url == url for o in revenues.observations)
+    assert all(o.accession and o.tag == "Revenues" for o in revenues.observations)
+
+
+@respx.mock
+async def test_facts_dedups_and_caps_per_concept() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        full = await get_company_facts(client, "320193", ["Revenues"])
+        capped = await get_company_facts(client, "320193", ["Revenues"], per_concept_limit=1)
+
+    rev_full = next(c for c in full.concepts if c.concept == "Revenues")
+    # 4 raw points: one exact dup removed -> 3 distinct (restatement kept).
+    assert rev_full.total_observations == 3
+    assert rev_full.returned_observations == 3
+    same_period = [o for o in rev_full.observations if str(o.end) == "2009-09-26"]
+    assert {o.value for o in same_period} == {42905000000.0, 42910000000.0}
+
+    rev_capped = next(c for c in capped.concepts if c.concept == "Revenues")
+    assert rev_capped.returned_observations == 1
+    assert rev_capped.total_observations == 3  # full distinct count still reported
+    assert str(rev_capped.observations[0].end) == "2009-09-26"  # most recent kept
+
+
+@respx.mock
+async def test_facts_explicit_concepts_and_missing() -> None:
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=FACTS_JSON))
+    async with make_client() as client:
+        result = await get_company_facts(client, "320193", ["Assets", "MadeUpThing"])
+
+    assert {c.concept for c in result.concepts} == {"Assets"}
+    assert result.missing_concepts == ["MadeUpThing"]
+
+
+@respx.mock
+async def test_facts_surfaces_same_concept_across_taxonomies() -> None:
+    # The same tag reported under two taxonomies yields one entry per taxonomy.
+    multi = {
+        "cik": 320193,
+        "entityName": "Apple Inc.",
+        "facts": {
+            "us-gaap": {
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {
+                                "end": "2009-09-26",
+                                "val": 1,
+                                "accn": "a-1",
+                                "fy": 2009,
+                                "fp": "FY",
+                                "form": "10-K",
+                                "filed": "2009-10-27",
+                            }
+                        ]
+                    }
+                }
+            },
+            "ifrs-full": {
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {
+                                "end": "2009-09-26",
+                                "val": 2,
+                                "accn": "a-2",
+                                "fy": 2009,
+                                "fp": "FY",
+                                "form": "20-F",
+                                "filed": "2009-10-27",
+                            }
+                        ]
+                    }
+                }
+            },
+        },
+    }
+    url = company_facts_url(320193)
+    respx.get(url).mock(return_value=httpx.Response(200, json=multi))
+    async with make_client() as client:
+        result = await get_company_facts(client, "320193", ["Assets"])
+
+    taxonomies = sorted(c.taxonomy for c in result.concepts)
+    assert taxonomies == ["ifrs-full", "us-gaap"]
+    assert result.missing_concepts == []
+
+
+async def test_facts_input_validation() -> None:
+    async with make_client() as client:
+        with pytest.raises(InvalidInputError):
+            await get_company_facts(client, "AAPL", ["net income"])  # space
+        with pytest.raises(InvalidInputError):
+            await get_company_facts(client, "AAPL", [])  # empty explicit list
+        with pytest.raises(InvalidInputError):
+            await get_company_facts(client, "AAPL", ["Assets"], per_concept_limit=0)
+        with pytest.raises(InvalidInputError):
+            await get_company_facts(
+                client, "AAPL", [f"Concept{i}" for i in range(MAX_FACTS_CONCEPTS + 1)]
+            )

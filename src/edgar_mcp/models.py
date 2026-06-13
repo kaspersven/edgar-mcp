@@ -65,3 +65,51 @@ class FinancialConcept(BaseModel):
         ..., description="Number of observations actually returned after the limit cap."
     )
     source_url: str = Field(..., description="SEC companyconcept API URL for this concept.")
+
+
+class ConceptFacts(BaseModel):
+    """One concept's observations within a bundled company-facts response.
+
+    Like FinancialConcept's body but without the per-concept source URL — in a
+    bundle every concept shares the single companyfacts source URL held on the
+    enclosing CompanyFacts. The same concept name can appear under more than one
+    taxonomy; each taxonomy match is a separate ConceptFacts entry.
+    """
+
+    taxonomy: str = Field(..., description="XBRL taxonomy the concept was found under.")
+    concept: str = Field(..., description="XBRL tag / concept name.")
+    label: str | None = Field(None, description="Human-readable concept label, if provided.")
+    description: str | None = Field(None, description="Concept description, if provided.")
+    units: list[str] = Field(..., description="Units present in the source data for this concept.")
+    observations: list[ConceptObservation] = Field(
+        ..., description="Deduplicated observations, most-recent-first by period end then filed."
+    )
+    total_observations: int = Field(
+        ..., description="Distinct observations available after dedup (may exceed those returned)."
+    )
+    returned_observations: int = Field(
+        ..., description="Number of observations actually returned after the per-concept cap."
+    )
+
+
+class CompanyFacts(BaseModel):
+    """A bundle of several key financial concepts for a single company.
+
+    Returned by get_company_facts. Holds one ConceptFacts per (taxonomy,
+    concept) match found in SEC's companyfacts payload, plus the names that were
+    requested but reported nowhere. Every observation carries the shared
+    companyfacts source URL as its provenance.
+    """
+
+    cik: str = Field(..., description="Zero-padded 10-digit CIK.")
+    entity_name: str | None = Field(None, description="Company name as reported by SEC.")
+    requested_concepts: list[str] = Field(
+        ..., description="Concept names requested (the default key set when none were given)."
+    )
+    concepts: list[ConceptFacts] = Field(
+        ..., description="Matched concepts, one entry per (taxonomy, concept) found."
+    )
+    missing_concepts: list[str] = Field(
+        ..., description="Requested concepts not reported under any taxonomy."
+    )
+    source_url: str = Field(..., description="SEC companyfacts API URL this bundle was built from.")

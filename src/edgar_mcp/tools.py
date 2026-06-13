@@ -19,14 +19,38 @@ from .client import (
     EdgarClient,
     EdgarHTTPError,
     company_concept_url,
+    company_facts_url,
     pad_cik,
 )
-from .models import ConceptObservation, FinancialConcept
+from .models import CompanyFacts, ConceptFacts, ConceptObservation, FinancialConcept
 
 # --- Limits --------------------------------------------------------------------
 
 DEFAULT_CONCEPT_LIMIT = 40
 MAX_CONCEPT_LIMIT = 500
+
+DEFAULT_FACTS_PER_CONCEPT = 8
+MAX_FACTS_PER_CONCEPT = 200
+MAX_FACTS_CONCEPTS = 50
+
+# Default bundle of widely-reported key financials, used when no concepts are
+# named. Revenue is surfaced under both the legacy and ASC-606 tags rather than
+# picking one; absent tags simply appear in missing_concepts.
+DEFAULT_KEY_CONCEPTS = (
+    "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "CostOfRevenue",
+    "GrossProfit",
+    "OperatingIncomeLoss",
+    "NetIncomeLoss",
+    "EarningsPerShareBasic",
+    "EarningsPerShareDiluted",
+    "Assets",
+    "Liabilities",
+    "StockholdersEquity",
+    "CashAndCashEquivalentsAtCarryingValue",
+    "NetCashProvidedByUsedInOperatingActivities",
+)
 
 # --- Input patterns ------------------------------------------------------------
 
@@ -156,6 +180,37 @@ def _parse_observation(
         return None
 
 
+def _collect_observations(
+    units_map: dict, *, source_url: str, tag: str, unit_filter: str | None
+) -> tuple[list[ConceptObservation], int]:
+    """Parse, dedup, and sort all observations in a concept's units map.
+
+    Drops only exact duplicates (every field equal, including provenance) so
+    restated values for the same period survive. Sorts most-recent-first by
+    period end, breaking ties on filing date. Returns the observations and their
+    distinct count (before any result-size cap).
+    """
+    observations: list[ConceptObservation] = []
+    seen: set[tuple] = set()
+    for unit_name, points in units_map.items():
+        if unit_filter is not None and unit_name != unit_filter:
+            continue
+        if not isinstance(points, list):
+            continue
+        for point in points:
+            obs = _parse_observation(point, unit_name, tag, source_url)
+            if obs is None:
+                continue
+            identity = _observation_identity(obs)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            observations.append(obs)
+
+    observations.sort(key=lambda o: (o.end, o.filed), reverse=True)
+    return observations, len(observations)
+
+
 async def get_financial_concept(
     client: EdgarClient,
     cik_or_ticker: str,
@@ -238,26 +293,9 @@ async def get_financial_concept(
 
     tag = str(payload.get("tag", concept))
 
-    observations: list[ConceptObservation] = []
-    seen: set[tuple] = set()
-    for unit_name, points in units_map.items():
-        if unit is not None and unit_name != unit:
-            continue
-        if not isinstance(points, list):
-            continue
-        for point in points:
-            obs = _parse_observation(point, unit_name, tag, source_url)
-            if obs is None:
-                continue
-            identity = _observation_identity(obs)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            observations.append(obs)
-
-    # Most-recent-first by period end, breaking ties on filing date.
-    observations.sort(key=lambda o: (o.end, o.filed), reverse=True)
-    total = len(observations)
+    observations, total = _collect_observations(
+        units_map, source_url=source_url, tag=tag, unit_filter=unit
+    )
     observations = observations[:capped]
 
     return FinancialConcept(
@@ -271,5 +309,139 @@ async def get_financial_concept(
         observations=observations,
         total_observations=total,
         returned_observations=len(observations),
+        source_url=source_url,
+    )
+
+
+# --- get_company_facts ----------------------------------------------------------
+
+
+def _validate_concepts(concepts: list[str] | None) -> list[str]:
+    """Normalize and validate the requested concept list.
+
+    Returns the default key set when ``concepts`` is None. Strips blanks,
+    de-duplicates while preserving order, and validates each name as an XBRL
+    tag. Raises InvalidInputError on a bad name, an empty explicit list, or
+    more than MAX_FACTS_CONCEPTS names.
+    """
+    if concepts is None:
+        return list(DEFAULT_KEY_CONCEPTS)
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in concepts:
+        name = raw.strip()
+        if not name:
+            continue
+        if not _CONCEPT_RE.match(name):
+            raise InvalidInputError(
+                f"concept {raw!r} must be an XBRL tag in PascalCase (letters and digits only)."
+            )
+        if name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+
+    if not cleaned:
+        raise InvalidInputError("concepts must contain at least one valid XBRL tag.")
+    if len(cleaned) > MAX_FACTS_CONCEPTS:
+        raise InvalidInputError(
+            f"too many concepts requested ({len(cleaned)}); the cap is {MAX_FACTS_CONCEPTS}."
+        )
+    return cleaned
+
+
+async def get_company_facts(
+    client: EdgarClient,
+    cik_or_ticker: str,
+    concepts: list[str] | None = None,
+    *,
+    per_concept_limit: int = DEFAULT_FACTS_PER_CONCEPT,
+) -> CompanyFacts:
+    """Fetch a bundle of key financial concepts for a company in one call.
+
+    Use this for a quick financial snapshot — several headline line items
+    (revenue, net income, assets, equity, cash flow, …) returned together,
+    most-recent-first, with provenance on every value. For the full history of a
+    single line item, use get_financial_concept instead.
+
+    Args:
+        cik_or_ticker: A ticker ("AAPL", "BRK-B") or a CIK ("320193" or
+            "0000320193"). Tickers are resolved via SEC's company_tickers map.
+        concepts: XBRL tags in PascalCase to fetch, e.g. ["Revenues", "Assets"].
+            When omitted, a default set of widely-reported key financials is
+            used. Each name is searched across every taxonomy present, so the
+            same name may yield multiple entries (e.g. us-gaap and dei).
+        per_concept_limit: Maximum observations returned per concept,
+            most-recent-first. Defaults to 8; values above the hard cap of 200
+            are clamped.
+
+    Returns:
+        A CompanyFacts bundle with one ConceptFacts entry per (taxonomy,
+        concept) match, the requested concept names, and the names reported
+        under no taxonomy (missing_concepts). Every observation carries its
+        value, unit, period, and provenance, sharing the single companyfacts
+        source URL. Restated values for a period are surfaced together rather
+        than collapsed.
+
+    Raises:
+        InvalidInputError: a concept name, the concept list, or the limit is invalid.
+        CompanyNotFoundError: the ticker matches no company.
+    """
+    requested = _validate_concepts(concepts)
+
+    if per_concept_limit < 1:
+        raise InvalidInputError("per_concept_limit must be >= 1.")
+    capped = min(per_concept_limit, MAX_FACTS_PER_CONCEPT)
+
+    cik = await resolve_cik(client, cik_or_ticker)
+    source_url = company_facts_url(cik)
+
+    data = await client.fetch_company_facts(cik)
+    payload = data if isinstance(data, dict) else {}
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        facts = {}
+
+    found: list[ConceptFacts] = []
+    matched: set[str] = set()
+    # Iterate taxonomies in a stable order so output is deterministic, and
+    # within each, the requested concepts in their requested order.
+    for taxonomy in sorted(facts):
+        taxonomy_concepts = facts[taxonomy]
+        if not isinstance(taxonomy_concepts, dict):
+            continue
+        for name in requested:
+            entry = taxonomy_concepts.get(name)
+            if not isinstance(entry, dict):
+                continue
+            units_map = entry.get("units")
+            if not isinstance(units_map, dict):
+                units_map = {}
+            observations, total = _collect_observations(
+                units_map, source_url=source_url, tag=name, unit_filter=None
+            )
+            limited = observations[:capped]
+            matched.add(name)
+            found.append(
+                ConceptFacts(
+                    taxonomy=taxonomy,
+                    concept=name,
+                    label=entry.get("label"),
+                    description=entry.get("description"),
+                    units=sorted(units_map),
+                    observations=limited,
+                    total_observations=total,
+                    returned_observations=len(limited),
+                )
+            )
+
+    missing = [name for name in requested if name not in matched]
+
+    return CompanyFacts(
+        cik=cik,
+        entity_name=payload.get("entityName"),
+        requested_concepts=requested,
+        concepts=found,
+        missing_concepts=missing,
         source_url=source_url,
     )
