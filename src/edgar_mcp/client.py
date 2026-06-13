@@ -55,6 +55,31 @@ def company_facts_url(cik: int | str) -> str:
     return f"{DATA_HOST}/api/xbrl/companyfacts/CIK{pad_cik(cik)}.json"
 
 
+def _accession_nodash(accession: str) -> str:
+    """Strip the dashes from an accession number for use in archive paths."""
+    return accession.replace("-", "")
+
+
+def filing_index_url(cik: int | str, accession: str) -> str:
+    """URL for a filing's index page in EDGAR's archive.
+
+    Archive paths use the CIK as an unpadded integer and the accession number
+    with its dashes removed.
+    """
+    return (
+        f"{SEC_HOST}/Archives/edgar/data/{int(cik)}/"
+        f"{_accession_nodash(accession)}/{accession}-index.htm"
+    )
+
+
+def filing_document_url(cik: int | str, accession: str, primary_document: str) -> str:
+    """URL for a filing's primary document in EDGAR's archive."""
+    return (
+        f"{SEC_HOST}/Archives/edgar/data/{int(cik)}/"
+        f"{_accession_nodash(accession)}/{primary_document}"
+    )
+
+
 # --- Errors --------------------------------------------------------------------
 
 
