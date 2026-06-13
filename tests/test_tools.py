@@ -15,8 +15,9 @@ from edgar_mcp.client import (
     company_concept_url,
     company_facts_url,
     company_tickers_url,
+    submissions_url,
 )
-from edgar_mcp.models import CompanyFacts, FinancialConcept
+from edgar_mcp.models import Company, CompanyFacts, FinancialConcept
 from edgar_mcp.tools import (
     DEFAULT_KEY_CONCEPTS,
     MAX_FACTS_CONCEPTS,
@@ -26,6 +27,7 @@ from edgar_mcp.tools import (
     get_company_facts,
     get_financial_concept,
     resolve_cik,
+    resolve_company,
 )
 
 UA = "EDGAR-MCP-Test test@example.com"
@@ -138,6 +140,96 @@ async def test_resolve_cik_rejects_garbage() -> None:
         for bad in ["", "  ", "a b", "@@@", "TOOLONGTICKERVALUE"]:
             with pytest.raises(InvalidInputError):
                 await resolve_cik(client, bad)
+
+
+# --- resolve_company -----------------------------------------------------------
+
+# A trimmed submissions payload, shaped like SEC's CIK{cik10}.json. Carries
+# extra keys (addresses, filings, …) the tool must ignore, plus blank/extra
+# tickers to exercise list cleaning.
+SUBMISSIONS_JSON = {
+    "cik": "320193",
+    "entityType": "operating",
+    "sic": "3571",
+    "sicDescription": "Electronic Computers",
+    "name": "Apple Inc.",
+    "tickers": ["AAPL", "", "  "],
+    "exchanges": ["Nasdaq"],
+    "fiscalYearEnd": "0928",
+    "stateOfIncorporation": "CA",
+    "addresses": {"business": {"city": "Cupertino"}},
+    "filings": {"recent": {"form": ["10-K"]}},
+}
+
+
+@respx.mock
+async def test_resolve_company_parses_submissions() -> None:
+    url = submissions_url("0000320193")
+    respx.get(url).mock(return_value=httpx.Response(200, json=SUBMISSIONS_JSON))
+    async with make_client() as client:
+        result = await resolve_company(client, "320193")
+
+    assert isinstance(result, Company)
+    assert result.cik == "0000320193"
+    assert result.name == "Apple Inc."
+    assert result.sic == "3571"
+    assert result.sic_description == "Electronic Computers"
+    assert result.exchanges == ["Nasdaq"]
+    assert result.entity_type == "operating"
+    # Blank tickers are dropped, real ones kept.
+    assert result.tickers == ["AAPL"]
+    # Fiscal year end surfaced raw and normalized.
+    assert result.fiscal_year_end == "0928"
+    assert result.fiscal_year_end_month_day == "09-28"
+    assert result.source_url == url
+
+
+@respx.mock
+async def test_resolve_company_from_ticker() -> None:
+    respx.get(company_tickers_url()).mock(return_value=httpx.Response(200, json=TICKERS_JSON))
+    url = submissions_url("0000320193")
+    respx.get(url).mock(return_value=httpx.Response(200, json=SUBMISSIONS_JSON))
+    async with make_client() as client:
+        result = await resolve_company(client, "aapl")
+
+    assert result.cik == "0000320193"
+    assert result.name == "Apple Inc."
+    assert result.source_url == url
+
+
+@respx.mock
+async def test_resolve_company_handles_missing_and_bad_fields() -> None:
+    # Sparse payload: missing name/sic/exchanges, fiscalYearEnd not MMDD.
+    sparse = {"cik": "1750", "fiscalYearEnd": "bogus"}
+    url = submissions_url("0000001750")
+    respx.get(url).mock(return_value=httpx.Response(200, json=sparse))
+    async with make_client() as client:
+        result = await resolve_company(client, "1750")
+
+    assert result.cik == "0000001750"
+    assert result.name is None
+    assert result.sic is None
+    assert result.sic_description is None
+    assert result.tickers == []
+    assert result.exchanges == []
+    # Unparseable fiscal-year-end: raw preserved, normalized form is None.
+    assert result.fiscal_year_end == "bogus"
+    assert result.fiscal_year_end_month_day is None
+    assert result.source_url == url
+
+
+@respx.mock
+async def test_resolve_company_unknown_ticker_raises() -> None:
+    respx.get(company_tickers_url()).mock(return_value=httpx.Response(200, json=TICKERS_JSON))
+    async with make_client() as client:
+        with pytest.raises(CompanyNotFoundError):
+            await resolve_company(client, "NOPE")
+
+
+async def test_resolve_company_rejects_garbage() -> None:
+    async with make_client() as client:
+        with pytest.raises(InvalidInputError):
+            await resolve_company(client, "a b")
 
 
 # --- get_financial_concept: validation -----------------------------------------

@@ -11,6 +11,42 @@ from datetime import date
 from pydantic import BaseModel, Field
 
 
+class Company(BaseModel):
+    """Identity and classification for a single company, from SEC submissions.
+
+    The structural facts SEC reports about an entity: its CIK, name, SIC
+    industry code, the exchanges and tickers it trades under, and its fiscal
+    year end. Values are exposed as reported (with the raw fiscal-year-end MMDD
+    string preserved alongside a normalized form) rather than opinionatedly
+    reduced.
+    """
+
+    cik: str = Field(..., description="Zero-padded 10-digit CIK.")
+    name: str | None = Field(None, description="Company name as reported by SEC.")
+    sic: str | None = Field(
+        None, description="Standard Industrial Classification code, if present."
+    )
+    sic_description: str | None = Field(
+        None, description="Human-readable description of the SIC code, if present."
+    )
+    tickers: list[str] = Field(
+        default_factory=list, description="Trading symbols reported for the company."
+    )
+    exchanges: list[str] = Field(
+        default_factory=list, description="Exchanges the company's securities trade on."
+    )
+    fiscal_year_end: str | None = Field(
+        None, description="Fiscal year end as reported, an 'MMDD' string, e.g. '0928'."
+    )
+    fiscal_year_end_month_day: str | None = Field(
+        None, description="Fiscal year end normalized to 'MM-DD', e.g. '09-28', when parseable."
+    )
+    entity_type: str | None = Field(
+        None, description="SEC entity type, e.g. 'operating', when present."
+    )
+    source_url: str = Field(..., description="SEC submissions API URL this record was built from.")
+
+
 class ConceptObservation(BaseModel):
     """A single reported XBRL fact for a concept, with full provenance.
 

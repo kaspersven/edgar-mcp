@@ -21,8 +21,15 @@ from .client import (
     company_concept_url,
     company_facts_url,
     pad_cik,
+    submissions_url,
 )
-from .models import CompanyFacts, ConceptFacts, ConceptObservation, FinancialConcept
+from .models import (
+    Company,
+    CompanyFacts,
+    ConceptFacts,
+    ConceptObservation,
+    FinancialConcept,
+)
 
 # --- Limits --------------------------------------------------------------------
 
@@ -129,6 +136,98 @@ async def resolve_cik(client: EdgarClient, cik_or_ticker: str) -> str:
     if cik is None:
         raise CompanyNotFoundError(f"No company found for ticker {ticker!r}.")
     return pad_cik(cik)
+
+
+# --- resolve_company -----------------------------------------------------------
+
+# A fiscal-year-end as SEC reports it: exactly four digits, MMDD.
+_FYE_RE = re.compile(r"^(\d{2})(\d{2})$")
+
+
+def _clean_str(value: object) -> str | None:
+    """Return a stripped non-empty string, or None for anything else/blank."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _clean_str_list(value: object) -> list[str]:
+    """Normalize a JSON array into a list of stripped, non-empty strings."""
+    if not isinstance(value, list):
+        return []
+    cleaned: list[str] = []
+    for item in value:
+        text = _clean_str(item)
+        if text is not None:
+            cleaned.append(text)
+    return cleaned
+
+
+def _normalize_fiscal_year_end(value: object) -> tuple[str | None, str | None]:
+    """Split a fiscal-year-end into its raw MMDD form and a 'MM-DD' normalization.
+
+    SEC reports fiscal year end as a four-digit MMDD string (e.g. '0928'). The
+    raw value is preserved as reported; the normalized form is only produced
+    when it parses as a real calendar month/day, otherwise it is None.
+    """
+    raw = _clean_str(value)
+    if raw is None:
+        return None, None
+    match = _FYE_RE.match(raw)
+    if not match:
+        return raw, None
+    month, day = int(match.group(1)), int(match.group(2))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return raw, None
+    return raw, f"{month:02d}-{day:02d}"
+
+
+async def resolve_company(client: EdgarClient, query: str) -> Company:
+    """Resolve a company to its identity and classification from SEC submissions.
+
+    Use this to look up who a company is — its CIK, legal name, SIC industry
+    code, the exchanges and tickers it trades under, and its fiscal year end —
+    starting from either a ticker or a CIK. This is usually the first call when
+    you have a name or symbol and need the CIK that the other tools require.
+
+    Args:
+        query: A ticker ("AAPL", "BRK-B") or a CIK ("320193" or "0000320193").
+            Tickers are resolved via SEC's company_tickers map.
+
+    Returns:
+        A Company with the zero-padded CIK, name, SIC code and description,
+        tickers, exchanges, and fiscal year end (both the raw MMDD string and a
+        normalized 'MM-DD' form), plus the SEC submissions source URL. Fields
+        absent from the submissions payload are returned as None or empty lists
+        rather than guessed.
+
+    Raises:
+        InvalidInputError: the query is neither a valid CIK nor a valid ticker.
+        CompanyNotFoundError: a valid ticker that matches no company.
+    """
+    cik = await resolve_cik(client, query)
+    source_url = submissions_url(cik)
+
+    data = await client.fetch_submissions(cik)
+    payload = data if isinstance(data, dict) else {}
+
+    fiscal_year_end, fiscal_year_end_month_day = _normalize_fiscal_year_end(
+        payload.get("fiscalYearEnd")
+    )
+
+    return Company(
+        cik=cik,
+        name=_clean_str(payload.get("name")),
+        sic=_clean_str(payload.get("sic")),
+        sic_description=_clean_str(payload.get("sicDescription")),
+        tickers=_clean_str_list(payload.get("tickers")),
+        exchanges=_clean_str_list(payload.get("exchanges")),
+        fiscal_year_end=fiscal_year_end,
+        fiscal_year_end_month_day=fiscal_year_end_month_day,
+        entity_type=_clean_str(payload.get("entityType")),
+        source_url=source_url,
+    )
 
 
 # --- get_financial_concept -----------------------------------------------------
